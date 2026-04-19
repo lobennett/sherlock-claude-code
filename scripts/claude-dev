@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# claude-dev: allocate (or reuse) a Sherlock compute node holding an interactive
+# Claude Code session inside tmux. Runs claude inside an Apptainer container
+# because the host OS is CentOS 7 (glibc 2.17) but claude requires glibc >= 2.28.
+#
+# Usage:
+#   claude-dev                 # uses defaults (24h walltime)
+#   claude-dev 08:00:00        # override walltime
+#
+# Env overrides:
+#   CLAUDE_DEV_PARTITION   (default: russpold)
+#   CLAUDE_DEV_MEM         (default: 16G)
+#   CLAUDE_DEV_WALL        (default: 24:00:00)
+#   CLAUDE_DEV_JOB_NAME    (default: claude-dev)
+#   CLAUDE_DEV_TMUX        (default: claude)
+#   CLAUDE_SIF             (default: $GROUP_HOME/singularity_images/claude_ubuntu24.sif)
+set -euo pipefail
+
+PARTITION="${CLAUDE_DEV_PARTITION:-russpold}"
+MEM="${CLAUDE_DEV_MEM:-16G}"
+WALL="${1:-${CLAUDE_DEV_WALL:-24:00:00}}"
+JOB_NAME="${CLAUDE_DEV_JOB_NAME:-claude-dev}"
+TMUX_SESSION="${CLAUDE_DEV_TMUX:-claude}"
+SIF="${CLAUDE_SIF:-$GROUP_HOME/singularity_images/claude_ubuntu24.sif}"
+
+if [[ ! -r "$SIF" ]]; then
+  echo "[claude-dev] ERROR: Apptainer image not found at $SIF" >&2
+  echo "[claude-dev] Build it with apptainer/pull.sh first." >&2
+  exit 1
+fi
+
+if [[ ! -r "$HOME/.claude/oauth_token" ]]; then
+  echo "[claude-dev] WARNING: ~/.claude/oauth_token not found; claude will prompt for auth." >&2
+fi
+
+# Reuse existing allocation if one is live for this user under the claude-dev job name.
+JOBID=$(squeue -h -u "$USER" -p "$PARTITION" -n "$JOB_NAME" -o %i | head -1)
+
+if [[ -z "$JOBID" ]]; then
+  echo "[claude-dev] No live allocation; requesting one (wall=$WALL mem=$MEM on $PARTITION)..." >&2
+  # Sherlock's salloc rejects --parsable, so parse the job ID from output.
+  SALLOC_OUT=$(salloc --partition="$PARTITION" --mem="$MEM" --time="$WALL" --job-name="$JOB_NAME" --no-shell 2>&1)
+  JOBID=$(echo "$SALLOC_OUT" | grep -oE '[Gg]ranted job allocation [0-9]+' | head -1 | awk '{print $NF}')
+  if [[ -z "$JOBID" ]]; then
+    JOBID=$(squeue -h -u "$USER" -p "$PARTITION" -n "$JOB_NAME" -o %i | head -1)
+  fi
+  if [[ -z "$JOBID" ]]; then
+    echo "[claude-dev] ERROR: salloc did not produce a job ID. Output was:" >&2
+    echo "$SALLOC_OUT" >&2
+    exit 1
+  fi
+  echo "[claude-dev] Allocated job $JOBID" >&2
+else
+  echo "[claude-dev] Reusing existing job $JOBID" >&2
+fi
+
+# Resolve the compute node. Retry briefly in case the allocation is still booting.
+for _ in 1 2 3 4 5; do
+  NODE=$(squeue -h -j "$JOBID" -o %N)
+  [[ -n "$NODE" ]] && break
+  sleep 2
+done
+
+if [[ -z "$NODE" ]]; then
+  echo "[claude-dev] ERROR: could not resolve node for job $JOBID" >&2
+  exit 1
+fi
+
+echo "[claude-dev] Connecting to $NODE (tmux session: $TMUX_SESSION)" >&2
+
+# On the compute node: ensure apptainer is on PATH, export the OAuth token via
+# the APPTAINERENV_ prefix so apptainer auto-imports it (stripped) into the
+# container, start tmux, and inside tmux exec claude through apptainer with
+# $HOME, $SCRATCH, and $GROUP_HOME bind-mounted.
+REMOTE_CMD=$(cat <<REMOTE
+set -euo pipefail
+command -v apptainer >/dev/null 2>&1 || { module purge; ml apptainer 2>/dev/null || ml singularity; }
+export APPTAINERENV_CLAUDE_CODE_OAUTH_TOKEN="\$(cat \$HOME/.claude/oauth_token 2>/dev/null || true)"
+cd "\$HOME"
+tmux new -A -s "$TMUX_SESSION" "apptainer exec --bind \$HOME,\$SCRATCH,\$GROUP_HOME '$SIF' ~/.local/bin/claude"
+REMOTE
+)
+
+exec ssh -t "$NODE" "$REMOTE_CMD"

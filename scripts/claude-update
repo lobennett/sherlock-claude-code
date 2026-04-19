@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+# claude-update: force-refresh the Claude Code binary on a short-lived Sherlock
+# compute node. Runs inside the Apptainer container so glibc matches.
+# Uses `claude update` first; falls back to re-running the installer if needed.
+#
+# Env overrides:
+#   CLAUDE_DEV_PARTITION   (default: russpold)
+#   CLAUDE_SIF             (default: $GROUP_HOME/singularity_images/claude_ubuntu24.sif)
+set -euo pipefail
+
+PARTITION="${CLAUDE_DEV_PARTITION:-russpold}"
+MEM="4G"
+WALL="00:10:00"
+JOB_NAME="claude-update"
+SIF="${CLAUDE_SIF:-$GROUP_HOME/singularity_images/claude_ubuntu24.sif}"
+
+if [[ ! -r "$SIF" ]]; then
+  echo "[claude-update] ERROR: Apptainer image not found at $SIF" >&2
+  echo "[claude-update] Build it with apptainer/pull.sh first." >&2
+  exit 1
+fi
+
+# Sherlock's salloc doesn't support --parsable, so parse the job ID from output.
+SALLOC_OUT=$(salloc --partition="$PARTITION" --mem="$MEM" --time="$WALL" --job-name="$JOB_NAME" --no-shell 2>&1)
+JOBID=$(echo "$SALLOC_OUT" | grep -oE '[Gg]ranted job allocation [0-9]+' | head -1 | awk '{print $NF}')
+if [[ -z "$JOBID" ]]; then
+  JOBID=$(squeue -h -u "$USER" -p "$PARTITION" -n "$JOB_NAME" -o %i | head -1)
+fi
+if [[ -z "$JOBID" ]]; then
+  echo "[claude-update] ERROR: salloc did not produce a job ID. Output was:" >&2
+  echo "$SALLOC_OUT" >&2
+  exit 1
+fi
+
+trap 'scancel "$JOBID" 2>/dev/null || true' EXIT
+
+for _ in 1 2 3 4 5; do
+  NODE=$(squeue -h -j "$JOBID" -o %N)
+  [[ -n "$NODE" ]] && break
+  sleep 2
+done
+
+if [[ -z "$NODE" ]]; then
+  echo "[claude-update] ERROR: could not resolve node for job $JOBID" >&2
+  exit 1
+fi
+
+echo "[claude-update] Updating on $NODE" >&2
+
+REMOTE_CMD=$(cat <<REMOTE
+set -euo pipefail
+command -v apptainer >/dev/null 2>&1 || { module purge; ml apptainer 2>/dev/null || ml singularity; }
+apptainer exec --bind \$HOME '$SIF' bash -c '~/.local/bin/claude update 2>&1 || curl -fsSL https://claude.ai/install.sh | bash'
+apptainer exec --bind \$HOME '$SIF' ~/.local/bin/claude --version
+REMOTE
+)
+
+ssh -t "$NODE" "$REMOTE_CMD"

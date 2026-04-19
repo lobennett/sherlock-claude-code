@@ -1,0 +1,27 @@
+# Credentials — never commit these
+oauth_token
+.credentials.json
+.env
+.env.local
+
+# Apptainer images — large binaries; pulled fresh per install
+*.sif
+*.simg
+*.img
+
+# Apptainer caches and tmp
+apptainer-cache/
+apptainer-tmp/
+
+# Claude Code state
+.claude/projects/
+.claude/downloads/
+.claude/local/
+.claude/statsig/
+
+# OS / editor cruft
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
